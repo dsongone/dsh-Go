@@ -1,11 +1,11 @@
 // What a hub adds for its agents to take part together: DSH as an agent of its own where
 // DSH does not run the host, and sessions that start as the person's own new ones do.
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { AgentHub } from '../agent-host/lib/agents/hub.js';
+import { AgentHub, dshAgentSpec } from '../agent-host/lib/agents/hub.js';
 
 function fakeModule() {
   const set = []; let next = 0;
@@ -41,6 +41,21 @@ test('DSH takes part by its own command, unless the host is DSH', async t => {
   const driver = { owns: key => key.startsWith('dsh/'), agents: async () => [], sessions: () => [] };
   assert.deepEqual(await ids({ peers: [driver] }), ['claude', 'codex']);
   assert.deepEqual(await ids({}), ['claude', 'codex'], 'nobody to take part with');
+});
+
+test('the DSH agent overlays the web profile patch, where model providers and the default model live', t => {
+  const home = mkdtempSync(join(tmpdir(), 'dsh-home-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const before = process.env.DSH_HOME;
+  process.env.DSH_HOME = home;
+  t.after(() => { if (before === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = before; });
+  assert.deepEqual(dshAgentSpec().args, ['--profile', 'acp'], 'no web profile yet');
+  const patch = join(home, 'profiles', 'web', 'cordis.patch.yml');
+  mkdirSync(join(home, 'profiles', 'web'), { recursive: true });
+  writeFileSync(patch, '[]\n');
+  assert.deepEqual(dshAgentSpec().args, ['--profile', 'acp'], 'an empty patch layer changes nothing');
+  writeFileSync(patch, '- id: agent-default-model\n  config: { provider: custom, model: m1 }\n');
+  assert.deepEqual(dshAgentSpec().args, ['--profile', 'acp', '--patch', patch]);
 });
 
 test("sessions agents open for each other start with the person's picks, also after a restart", async t => {

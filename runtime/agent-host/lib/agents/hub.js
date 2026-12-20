@@ -27,7 +27,7 @@
 // prompt at a time, so the hub keeps that queue for it (#hold, #drain) and
 // announces it with the same `pending.changed` events the native queues emit.
 import { createHash, randomUUID } from 'node:crypto';
-import { accessSync, constants, statSync } from 'node:fs';
+import { accessSync, constants, readFileSync, statSync } from 'node:fs';
 import { mkdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
@@ -121,8 +121,21 @@ const commandOf = command => ({ name: command.name, ...optional('description', c
 const imageOf = ref => ({ id: ref.id, width: ref.width, height: ref.height, ...optional('mediaType', ref.mediaType), ...optional('name', ref.name) });
 const commandsOf = async capabilities => (capabilities.commands === undefined ? [] : (await capabilities.commands.list().catch(() => [])).map(commandOf));
 
-/** DSH as its own command offers it (`dsh --profile acp`), for a host DSH does not run in. */
-const DSH_AGENT = { key: 'dsh', label: 'DSH', command: 'dsh', args: ['--profile', 'acp'], versionArgs: ['--version'], hint: 'Install DSH: npm i -g @deepseek-ai/dsh' };
+/**
+ * DSH as its own command offers it (`dsh --profile acp`), for a host DSH does not run in.
+ * The acp profile carries none of the person's model providers or default model — those
+ * live in the web profile's patch layer, which is where the App's model settings write.
+ * Overlay that layer so an ACP session (a hive seat, an agent chat) starts on the same
+ * providers and default model as a web chat instead of the engine's built-in DeepSeek.
+ */
+export function dshAgentSpec() {
+  const patch = join(process.env.DSH_HOME?.trim() || join(homedir(), '.dsh'), 'profiles', 'web', 'cordis.patch.yml');
+  let overlay = [];
+  try {
+    if (readFileSync(patch, 'utf8').trim() !== '[]') overlay = ['--patch', patch];
+  } catch { /* no web profile on this host: the acp profile stands alone */ }
+  return { key: 'dsh', label: 'DSH', command: 'dsh', args: ['--profile', 'acp', ...overlay], versionArgs: ['--version'], hint: 'Install DSH: npm i -g @deepseek-ai/dsh' };
+}
 
 /** Synchronous PATH/file existence check without spawning the CLI. */
 function commandExistsOnPath(command, env = process.env) {
@@ -382,7 +395,7 @@ export class AgentHub {
       useInstalledClaudeSdk(module, this.#dataRoot);
       const customSpecs = await this.#custom.list();
       const dshSpec = this.#dshAgent
-        ? this.#applyCommandOverride(attachPresetAcpChannel(DSH_AGENT, { resolveEnv: () => this.#cliEnvDelta() }), 'acp:dsh', true)
+        ? this.#applyCommandOverride(attachPresetAcpChannel(dshAgentSpec(), { resolveEnv: () => this.#cliEnvDelta() }), 'acp:dsh', true)
         : undefined;
       if (dshSpec) this.#specs.set('acp:dsh', dshSpec);
       const specs = [
