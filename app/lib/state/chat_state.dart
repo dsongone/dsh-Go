@@ -557,6 +557,9 @@ class ChatController extends Notifier<ChatState> {
   Completer<bool> _syncReady = Completer<bool>();
   Future<bool>? _resyncFuture;
   Object? _resyncOwner;
+  Timer? _syncWatchdog;
+  int _syncWatchdogAttempts = 0;
+  DateTime? _awaySince;
   bool _autoApprove = false;
   Set<String> _autoAnswered = const {};
   HostRef? _approvalHost;
@@ -653,6 +656,10 @@ class ChatController extends Notifier<ChatState> {
     _syncScope = Object();
     _resyncFuture = null;
     _resyncOwner = null;
+    _syncWatchdog?.cancel();
+    _syncWatchdog = null;
+    _syncWatchdogAttempts = 0;
+    _awaySince = null;
     // Kept a minute after the last screen leaves (a quick switch back reuses
     // it), and as long as a turn, an unechoed prompt or auto-approve still
     // needs the stream.
@@ -689,6 +696,7 @@ class ChatController extends Notifier<ChatState> {
       _flush = null;
       _stopTimeout?.cancel();
       _awayTimer?.cancel();
+      _syncWatchdog?.cancel();
       unawaited(_sub?.cancel());
       unawaited(_states?.cancel());
     });
@@ -765,13 +773,25 @@ class ChatController extends Notifier<ChatState> {
     _awayTimer?.cancel();
     _awayLong = false;
     if (!onScreen) {
+      _awaySince ??= DateTime.now();
       _awayTimer = Timer(quietAfter, () {
         _awayLong = true;
         _quietIfRunning();
       });
-    } else if (_quiet) {
+      return;
+    }
+    final away = _awaySince == null ? Duration.zero : DateTime.now().difference(_awaySince!);
+    _awaySince = null;
+    if (_quiet) {
       _quiet = false;
       if (!building) _relisten();
+    } else if (!building && (!_synchronized || away >= quietAfter)) {
+      // iOS freezes the app in the background and the SSH/WebSocket pair can
+      // come back half-dead: the watch neither errors nor ends, so no
+      // snapshot ever arrives and the composer stays on 「正在同步对话」
+      // until the app is killed. Reopen the follow on return instead of
+      // trusting a connection that was out of sight that long.
+      unawaited(resync());
     }
   }
 
@@ -853,7 +873,8 @@ class ChatController extends Notifier<ChatState> {
 
   /// Reopens the actual follow, even when the mux itself never disconnected.
   /// Deduplicated and bounded; only an applied fresh snapshot is success.
-  Future<bool> resync() {
+  Future<bool> resync({bool automatic = false}) {
+    if (!automatic) _syncWatchdogAttempts = 0;
     if (_resyncFuture case final existing?) return existing;
     final client = _client;
     if (client == null) return Future.value(false);
@@ -891,6 +912,35 @@ class ChatController extends Notifier<ChatState> {
         }
       }
     })();
+  }
+
+  /// How long a follow may stay without its baseline snapshot before it is
+  /// treated as half-dead rather than merely slow.
+  static const syncWatchdogAfter = Duration(seconds: 10);
+
+  /// A watch whose snapshot never arrives used to leave the chat syncing
+  /// forever: [waitForSync]'s timeout only runs on send, and the composer is
+  /// disabled while syncing. Retry once automatically, then surface the
+  /// interrupted state with its manual 重新同步 action.
+  void _armSyncWatchdog(Object listener) {
+    _syncWatchdog?.cancel();
+    _syncWatchdog = Timer(syncWatchdogAfter, () {
+      if (!ref.mounted || !identical(listener, _listenOwner) || _synchronized) return;
+      if (_syncWatchdogAttempts >= 1) {
+        _watchEnded = true;
+        _markSyncing();
+        if (!_syncReady.isCompleted) _syncReady.complete(false);
+        state = state.copyWith(
+          error: appL10n.stateChatSyncInterrupted,
+          syncError: appL10n.stateChatSyncInterrupted,
+          streamLost: true,
+          loading: false,
+        );
+        return;
+      }
+      _syncWatchdogAttempts++;
+      unawaited(resync(automatic: true));
+    });
   }
 
   void _retireHostRequests() {
@@ -1014,6 +1064,9 @@ class ChatController extends Notifier<ChatState> {
               _snapshotGeneration = client.mux.generation;
               _followSnapshot = event;
               _synchronized = true;
+              _syncWatchdog?.cancel();
+              _syncWatchdog = null;
+              _syncWatchdogAttempts = 0;
               // One publication: no ready state containing the old inbox.
               _publish(freshSnapshot: true);
               if (!_syncReady.isCompleted) _syncReady.complete(true);
@@ -1024,6 +1077,7 @@ class ChatController extends Notifier<ChatState> {
           },
           onError: (Object e, StackTrace stack) {
             if (!current()) return;
+            _syncWatchdog?.cancel();
             _watchEnded = true;
             _markSyncing();
             if (!_syncReady.isCompleted) _syncReady.complete(false);
@@ -1040,12 +1094,14 @@ class ChatController extends Notifier<ChatState> {
           },
           onDone: () {
             if (!current()) return;
+            _syncWatchdog?.cancel();
             _watchEnded = true;
             _markSyncing();
             if (!_syncReady.isCompleted) _syncReady.complete(false);
             state = state.copyWith(streamLost: true, loading: false);
           },
         );
+    _armSyncWatchdog(listener);
   }
 
   Set<String> _inboxIds() => {for (final q in _transcript.inbox) ?q.requestId};

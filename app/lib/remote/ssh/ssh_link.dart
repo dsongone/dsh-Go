@@ -655,6 +655,11 @@ class SshHostLink implements HostLink {
         // regular keepalive.
         unawaited(() async {
           final alive = await _ping(const Duration(seconds: 5));
+          if (alive && hasDsh && _client?.mux.state != DshConnectionState.connected) {
+            // SSH survived but the DSH mux did not: probe the DSH port so a
+            // dead process is replaced instead of leaving chats syncing.
+            await _probeDsh();
+          }
           if (!alive) {
             _backoff.reset();
             _lost(
