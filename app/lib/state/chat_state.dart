@@ -915,8 +915,10 @@ class ChatController extends Notifier<ChatState> {
   }
 
   /// How long a follow may stay without its baseline snapshot before it is
-  /// treated as half-dead rather than merely slow.
-  static const syncWatchdogAfter = Duration(seconds: 10);
+  /// treated as half-dead rather than merely slow. Deliberately longer than
+  /// [resync]'s own 10-second recovery deadline, so a manual recovery times
+  /// out through that path first instead of racing this watchdog.
+  static const syncWatchdogAfter = Duration(seconds: 12);
 
   /// A watch whose snapshot never arrives used to leave the chat syncing
   /// forever: [waitForSync]'s timeout only runs on send, and the composer is
